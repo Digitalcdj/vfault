@@ -58,7 +58,7 @@ PREFIX_INDEX = {}  # Prefix buckets: prefix -> [subjects...]
 
 # Shard access control
 FREE_SHARDS = {'wordpress'}
-PAID_SHARDS = {'woocommerce', 'python', 'javascript', 'laravel', 'react'}
+PAID_SHARDS = {'woocommerce', 'python', 'javascript', 'laravel', 'react', 'django'}
 ALL_SHARDS = FREE_SHARDS | PAID_SHARDS
 
 # Namespace patterns: if a name matches any of these, it *should* be in a shard.
@@ -74,6 +74,7 @@ SHARD_NAMESPACE_PREFIXES = (
 )
 
 SHARD_NAMESPACE_DOTTED_MODULES = (
+    'django.',
     'os.', 'sys.', 'json.', 're.', 'math.', 'datetime.', 'collections.',
     'pathlib.', 'hashlib.', 'random.', 'itertools.', 'functools.', 'typing.',
     'io.', 'csv.', 'sqlite3.', 'http.', 'urllib.', 'logging.', 'threading.',
@@ -736,6 +737,14 @@ def extract_claims(text):
             continue
         claims.add(name)
 
+    # Django dotted references. Module paths in import lines are not claims,
+    # so a name must either be a call or a known shard subject.
+    for match in re.finditer(r'\bdjango(?:\.\w+)+', text):
+        name = match.group(0)
+        is_call = text[match.end():].lstrip().startswith('(')
+        if is_call or name in HOT_CACHE:
+            claims.add(name)
+
     # Laravel and general function calls with parentheses
     for match in re.finditer(r'\b([a-z_]{2,80})\s*\(', text):
         name = match.group(1)
@@ -808,6 +817,29 @@ def extract_calls_with_params(text):
             if func_name not in calls:
                 calls[func_name] = params_text
     return calls
+
+
+def is_plain_call(text, func_name, params_text):
+    """True for an ordinary code statement such as foo( $a, true );
+    as opposed to a stated signature with types or defaults."""
+    if '=' in params_text or re.search(r'[\w)]\s+&?\$', params_text):
+        return False
+    pattern = (r'\b' + re.escape(func_name) + r'\s*\(\s*'
+               + re.escape(params_text) + r'\s*\)\s*;')
+    return re.search(pattern, text) is not None
+
+
+def is_real_call_problem(func_name, param_result):
+    """Variable names in a call are the caller's own, so they only count
+    when one is a documented old parameter name, or there are too many."""
+    old_names = {e['old_param'] for e in PARAM_HISTORY.get(func_name, [])
+                 if e['old_param']}
+    if old_names.intersection(param_result['extra_params']):
+        return True
+    stored = re.findall(r'\$(\w+)', param_result['stored_params'])
+    if '...' in param_result['stored_params'] or not stored:
+        return False
+    return param_result['stated_params'].count(',') + 1 > len(stored)
 
 
 # ---------------------------------------------------------------------------
@@ -1692,8 +1724,12 @@ def verify_text(text, allowed_shards=None, whitelist=None, disable_rules=None):
         if func_name not in checkable:
             continue
         param_result = compare_params(func_name, stated_params, allowed_shards)
-        if param_result and param_result['status'] == 'param_mismatch':
-            results['param_issues'].append(param_result)
+        if not param_result or param_result['status'] != 'param_mismatch':
+            continue
+        if (is_plain_call(text, func_name, stated_params)
+                and not is_real_call_problem(func_name, param_result)):
+            continue
+        results['param_issues'].append(param_result)
 
     # ── Second pass: class/method pairing validation ──────────────
     # Extract ClassName::method and ClassName->method pairs,
